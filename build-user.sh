@@ -15,7 +15,8 @@
 #      skipped — see NOTES.md).
 #   5. D8 -> dex, zipalign, sign with a local debug key.
 #
-# Output: out/Dialer-user.apk   (install: adb install -r out/Dialer-user.apk)
+# Output: out/AxionDialer.apk  (package com.axion.dialer; install:
+#           adb install -r out/AxionDialer.apk)
 #
 # Limitations vs. Soong build (documented in out/NOTES.md):
 #   - Signed with a debug key => cannot replace the privileged system
@@ -28,9 +29,9 @@
 
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-OUT="$ROOT/out"
-LIBS="$ROOT/libs"
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+OUT="$REPO/out"
+LIBS="$REPO/libs"
 BUILD="$OUT/build"
 SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-$HOME/Android/Sdk}}"
 MIN_SDK=29          # keep in sync with build.gradle MIN_SDK if added
@@ -38,6 +39,13 @@ TARGET_SDK=35
 AAPT_VER="${AAPT_VERSION:-35.0.0}"
 STUB_URL="${HIDDEN_API_STUB:-https://raw.githubusercontent.com/Reginer/aosp-android-jar/android14/platform_34.jar}"
 APKSIGNER_PASS="android"
+
+# Package rename: build from a rewritten copy so the app installs alongside
+# (and never conflicts with) the system dialer com.android.dialer.
+APP_PACKAGE="${APP_PACKAGE:-com.axion.dialer}"
+SRC_TREE="$OUT/pkg-$APP_PACKAGE"   # regenerated every build
+ROOT="$SRC_TREE"                   # everything below operates on the renamed tree
+APK_NAME="AxionDialer.apk"
 
 RED=$'\033[31m'; GRN=$'\033[32m'; YLW=$'\033[33m'; NC=$'\033[0m'
 info()  { echo "${GRN}[build]${NC} $*"; }
@@ -48,20 +56,40 @@ usage() {
     cat <<EOF
 Usage: ./build-user.sh [command]
 Commands:
-  (default)   Build out/Dialer-user.apk
+  (default)   Build out/AxionDialer.apk (package com.axion.dialer, renamed
+              from com.android.dialer so it coexists with the system dialer)
   setup-sdk   Download Android cmdline-tools into \$SDK_ROOT (default
               \$HOME/Android/Sdk) and install build-tools;$AAPT_VER +
               platforms;android-$TARGET_SDK via sdkmanager.
   clean       Remove out/ and libs/ caches.
 Environment:
   ANDROID_HOME / ANDROID_SDK_ROOT / SDK_ROOT   SDK location
+  APP_PACKAGE                                  app package (default com.axion.dialer)
   AAPT_VERSION                                 build-tools version (default $AAPT_VER)
+NOTE: The SDK directory must be writable by your user. If you installed the
+      SDK under a system path like /opt/android-sdk, either chown it or use a
+      per-user SDK (recommended):  SDK_ROOT=\$HOME/Android/Sdk ./build-user.sh setup-sdk
 EOF
 }
 
+# Resolve an SDK dir that is actually writable by the current user.
+resolve_sdk_dest() {
+    local dest="${1:-$HOME/Android/Sdk}"
+    # Walk up to the nearest existing ancestor and test writability there.
+    local probe="$dest"
+    while [[ ! -d "$probe" && "$probe" != "/" ]]; do probe="$(dirname "$probe")"; done
+    if [[ ! -w "$probe" ]]; then
+        warn "'$dest' is not writable by $(id -un) (owned by $(stat -c '%U' "$probe" 2>/dev/null || echo '?'))."
+        warn "Falling back to $HOME/Android/Sdk instead of failing."
+        dest="$HOME/Android/Sdk"
+    fi
+    echo "$dest"
+}
+
 setup_sdk() {
-    local dest="${SDK_ROOT:-$SDK}"
-    mkdir -p "$dest/cmdline-tools"
+    local dest
+    dest="$(resolve_sdk_dest "${SDK_ROOT:-$SDK}")"
+    mkdir -p "$dest/cmdline-tools" || die "Cannot create $dest/cmdline-tools. Fix ownership (sudo chown -R \$USER '$dest') or pass SDK_ROOT=<writable-path>."
     if [[ ! -x "$dest/cmdline-tools/latest/bin/sdkmanager" ]]; then
         info "Downloading Android command-line tools..."
         local zip="$dest/cmdline-tools.zip"
@@ -71,16 +99,26 @@ setup_sdk() {
         mv "$dest/cmdline-tools/cmdline-tools" "$dest/cmdline-tools/latest"
         rm -f "$zip"
     fi
-    info "Installing build-tools;$AAPT_VER and platforms;android-$TARGET_SDK..."
+    info "Installing build-tools;$AAPT_VER and platforms;android-$TARGET_SDK into $dest ..."
     yes | "$dest/cmdline-tools/latest/bin/sdkmanager" --licenses >/dev/null 2>&1 || true
-    "$dest/cmdline-tools/latest/bin/sdkmanager" \
+    "$dest/cmdline-tools/latest/bin/sdkmanager" --sdk_root="$dest" \
         "build-tools;$AAPT_VER" "platforms;android-$TARGET_SDK" "platform-tools"
     info "SDK ready at $dest"
+    info "For the build step use:  ANDROID_HOME=$dest ./build-user.sh"
 }
 
 if [[ "${1:-build}" == "setup-sdk" ]]; then setup_sdk; exit 0; fi
 if [[ "${1:-build}" == "clean" ]]; then rm -rf "$OUT" "$LIBS"; info "Cleaned."; exit 0; fi
 [[ "${1:-build}" == "build" ]] || { usage; exit 1; }
+
+# ------------------------------------------------------- package rewriting
+rewrite_tree() {
+    info "Rewriting sources to package $APP_PACKAGE -> $SRC_TREE ..."
+    mkdir -p "$OUT"
+    python3 "$REPO/tools/rewrite_package.py" "$APP_PACKAGE" "$SRC_TREE" \
+        || die "Package rewrite failed. Is $APP_PACKAGE a valid applicationId?"
+    [[ -f "$ROOT/AndroidManifest.xml" ]] || die "Rewritten tree missing AndroidManifest.xml"
+}
 
 # ---------------------------------------------------------------- toolchain
 check_toolchain() {
@@ -161,7 +199,7 @@ fetch_deps() {
         fi
     done
     # AOSP-local prebuilts referenced by Android.bp
-    cp -f "$ROOT"/prebuilts/*.jar "$LIBS/" 2>/dev/null || true
+    cp -f "$REPO"/prebuilts/*.jar "$LIBS/" 2>/dev/null || true
     # LineageOS hidden API lib (org.lineageos.lib.phone)
     if [[ ! -f "$LIBS/lineage-lib-phone.jar" ]]; then
         curl -fsSL -o "$LIBS/lineage-lib-phone.jar" \
@@ -178,9 +216,9 @@ fetch_deps() {
 # ------------------------------------------------------- bp parsing helpers
 bp_list() { # $1=key [$2=strip-prefix]
     if [[ $# -ge 2 ]]; then
-        python3 "$ROOT/tools/bp_list.py" "$ROOT/Android.bp" "$1" --strip "$2"
+        python3 "$REPO/tools/bp_list.py" "$ROOT/Android.bp" "$1" --strip "$2"
     else
-        python3 "$ROOT/tools/bp_list.py" "$ROOT/Android.bp" "$1"
+        python3 "$REPO/tools/bp_list.py" "$ROOT/Android.bp" "$1"
     fi
 }
 
@@ -194,7 +232,7 @@ gen_resources() {
     local resdirs
     mapfile -t resdirs < <(bp_list resource_dirs)
     [[ ${#resdirs[@]} -gt 0 ]] || die "Could not parse resource_dirs from Android.bp"
-    python3 "$ROOT/tools/merge_res.py" "$ROOT" "$merged" "${resdirs[@]}"
+    python3 "$REPO/tools/merge_res.py" "$ROOT" "$merged" "${resdirs[@]}"
 
     local pkgs
     mapfile -t pkgs < <(bp_list aaptflags "--extra-packages ")
@@ -318,7 +356,7 @@ package_apk() {
     unzip -qo base.apk -d unpacked
     cp "$BUILD"/dex/*.dex unpacked/
     (cd unpacked && zip -qrX ../unaligned.apk .)
-    cd "$ROOT"
+    cd "$REPO"
     "$ZIPALIGN" -f 4 "$staged/unaligned.apk" "$staged/aligned.apk"
 
     # debug keystore
@@ -331,13 +369,14 @@ package_apk() {
     fi
     "$APKSIGNER" sign --ks "$ks" --ks-key-alias androiddebugkey \
         --ks-pass pass:"$APKSIGNER_PASS" --key-pass pass:"$APKSIGNER_PASS" \
-        --out "$OUT/Dialer-user.apk" "$BUILD/stage/aligned.apk"
-    "$APKSIGNER" verify "$OUT/Dialer-user.apk"
+        --out "$OUT/$APK_NAME" "$BUILD/stage/aligned.apk"
+    "$APKSIGNER" verify "$OUT/$APK_NAME"
     info "APK signed & verified."
 }
 
 # -------------------------------------------------------------------- main
 mkdir -p "$OUT"
+rewrite_tree
 check_toolchain
 fetch_deps
 gen_resources
@@ -347,7 +386,9 @@ package_apk
 
 cat > "$OUT/NOTES.md" <<'EOF'
 # Dialer user-app build notes
-- Output: out/Dialer-user.apk (debug-signed, installed as a normal user app).
+- Output: out/AxionDialer.apk (debug-signed, installed as a normal user app).
+- Package renamed to com.axion.dialer (tree generated under out/pkg-com.axion.dialer
+  by tools/rewrite_package.py) so it coexists with the system dialer.
 - `dialer-rootcomponentprocessor` (AOSP Soong java_plugin) is excluded from
   compilation; code paths relying on generated root components fall back to
   their no-op defaults. If you hit injection crashes at startup, rebuild via
@@ -359,6 +400,6 @@ cat > "$OUT/NOTES.md" <<'EOF'
 EOF
 
 echo
-info "Done → $OUT/Dialer-user.apk"
-ls -lh "$OUT/Dialer-user.apk"
-echo "Install: adb install -r \"$OUT/Dialer-user.apk\""
+info "Done → $OUT/$APK_NAME"
+ls -lh "$OUT/$APK_NAME"
+echo "Install: adb install -r \"$OUT/$APK_NAME\""
